@@ -1,0 +1,268 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy.stats import spearmanr
+import os
+from datetime import datetime
+import warnings
+
+plt.rcParams["font.family"] = ["SimHei", "WenQuanYi Micro Hei", "Heiti TC"]
+plt.rcParams['axes.unicode_minus'] = False
+warnings.filterwarnings('ignore')
+
+
+class REITSFactorAnalyzer:
+    def __init__(self, file_path=None, output_dir='results'):
+        if file_path is None:
+            file_path = os.path.join("C:", "Users", "wwwan", "Desktop", "9.27-REITS量化研究.xlsx")
+        self.file_path = file_path
+        self.output_dir = output_dir
+        self.data = None
+        self.ic_results = None
+        self.icir_results = None
+        if not os.path.exists(self.output_dir):
+            os.makedirs(self.output_dir)
+
+    # 加载
+    def load_data(self):
+        print(f"加载数据文件: {self.file_path}")
+        try:
+            if self.file_path.endswith('.xlsx'):
+                self.data = pd.read_excel(self.file_path)
+            elif self.file_path.endswith('.csv'):
+                self.data = pd.read_csv(self.file_path)
+            else:
+                raise ValueError("不支持")
+            print(f"加载成功，共 {self.data.shape[0]} 行，{self.data.shape[1]} 列")
+            return True
+        except Exception as e:
+            print(f"加载失败: {str(e)}")
+            return False
+
+    def preprocess_data(self):
+        if self.data is None:
+            print("请先加载数据")
+            return False
+        print("开始数据预处理...")
+        date_columns = ['日期'] if '日期' in self.data.columns else []
+        for col in date_columns:
+            self.data[col] = pd.to_datetime(self.data[col])
+
+        # 处理缺失值
+        print(f"缺失值情况:\n{self.data.isnull().sum()}")
+        numeric_cols = self.data.select_dtypes(include=['float64', 'int64']).columns
+        for col in numeric_cols:
+            if self.data[col].isnull().sum() > 0:
+                if '行业' in self.data.columns:
+                    self.data[col] = self.data.groupby('行业')[col].transform(
+                        lambda x: x.fillna(x.median())
+                    )
+                else:
+                    self.data[col].fillna(self.data[col].median(), inplace=True)
+        print("数据预处理完成")
+        return True
+
+    # 计算
+    def create_factors(self):
+        if self.data is None:
+            print("请先加载数据")
+            return False
+        print("开始构建因子...")
+        if '周收益率' not in self.data.columns and '周涨跌' in self.data.columns:
+            self.data['周收益率'] = self.data['周涨跌'] / 100
+            print("已计算周收益率因子")
+
+        if '周收益率绝对值/成交额' not in self.data.columns:
+            if '周收益率' in self.data.columns and '周成交额' in self.data.columns:
+                self.data['周收益率绝对值/成交额'] = np.where(
+                    self.data['周成交额'] > 0,
+                    self.data['周收益率'].abs() / self.data['周成交额'],
+                    np.nan
+                )
+                print("已计算周收益率绝对值/成交额因子")
+            else:
+                print("缺少计算周收益率绝对值/成交额所需的列")
+                return False
+
+        if '月收益率' not in self.data.columns:
+            if '代码' in self.data.columns and '日期' in self.data.columns and '周收益率' in self.data.columns:
+                self.data = self.data.sort_values(['代码', '日期'])
+                self.data['月收益率'] = self.data.groupby('代码')['周收益率'].rolling(window=4).apply(
+                    lambda x: (1 + x).prod() - 1
+                ).reset_index(level=0, drop=True)
+                print("已计算月收益率检测指标")
+            else:
+                print("缺少计算月收益率所需的列")
+
+        print("因子构建完成")
+        return True
+
+    def calculate_ic(self, factor_col, target_col, group_col='日期'):
+        ic_values = []
+        for _, group in self.data.groupby(group_col):
+            valid_data = group[[factor_col, target_col]].dropna()
+
+            if len(valid_data) < 10:
+                ic = np.nan
+            else:
+                ic, _ = spearmanr(valid_data[factor_col], valid_data[target_col])
+
+            ic_values.append({
+                group_col: group[group_col].iloc[0],
+                '因子': factor_col,
+                '目标变量': target_col,
+                'IC值': ic
+            })
+
+        return pd.DataFrame(ic_values)
+
+    def calculate_ic_weekly(self):
+        if self.data is None:
+            print("加载数据")
+            return False
+
+        print("计算IC值...")
+
+        factor_columns = [
+            '单季度收益率', '中债REITS估值收益率', 'P/FFO',
+            '周换手率', '月换手率', '年换手率',
+            '流通市值', '周开盘价', '周收益率',
+            '周收益率绝对值/成交额', '年化派息率'
+        ]
+
+        existing_factors = [f for f in factor_columns if f in self.data.columns]
+
+        target_columns = ['周收益率', '月收益率']
+        existing_targets = [t for t in target_columns if t in self.data.columns]
+
+        print(f"将计算 {len(existing_factors)} 个因子与 {len(existing_targets)} 个目标变量的IC值")
+
+        all_ic = []
+        for factor in existing_factors:
+            for target in existing_targets:
+                print(f"计算因子 {factor} 与目标变量 {target} 的IC值")
+                ic_df = self.calculate_ic(factor, target)
+                all_ic.append(ic_df)
+
+        self.ic_results = pd.concat(all_ic, ignore_index=True)
+        print("IC值计算完成")
+        return True
+
+    def calculate_icir(self):
+        if self.ic_results is None:
+            print("请先计算IC值")
+            return False
+
+        print("开始计算ICIR...")
+
+        self.icir_results = self.ic_results.groupby(['因子', '目标变量']).agg(
+            IC均值=('IC值', 'mean'),
+            IC标准差=('IC值', 'std'),
+            ICIR=('IC值', lambda x: x.mean() / x.std() if x.std() != 0 else 0),
+            正IC比例=('IC值', lambda x: (x > 0).mean()),
+            样本量=('IC值', 'count')
+        ).reset_index()
+
+        print("ICIR计算完成")
+        return True
+
+    def analyze_factor_performance(self):
+        if self.icir_results is None:
+            print("请先计算ICIR")
+            return False
+
+        print("\n" + "=" * 50)
+        print("因子表现分析结果")
+        print("=" * 50)
+
+        for target in self.icir_results['目标变量'].unique():
+            target_data = self.icir_results[self.icir_results['目标变量'] == target]
+            ranked_data = target_data.sort_values('ICIR', key=lambda x: abs(x), ascending=False)
+
+            print(f"\n目标变量: {target}")
+            print("因子排名（按ICIR绝对值）:")
+            for i, row in enumerate(ranked_data.itertuples()):
+                print(
+                    f"{i + 1}. {row.因子} - IC均值: {row.IC均值:.4f}, ICIR: {row.ICIR:.4f}, 正IC比例: {row.正IC比例:.2%}")
+
+        return True
+
+    def plot_ic_results(self):
+        if self.ic_results is None or self.icir_results is None:
+            print("请先计算IC和ICIR值")
+            return False
+        print("生成可视化结果...")
+
+        plt.figure(figsize=(15, 10))
+        targets = self.ic_results['目标变量'].unique()
+        factors = self.ic_results['因子'].unique()
+
+        for i, target in enumerate(targets, 1):
+            plt.subplot(len(targets), 1, i)
+            target_data = self.ic_results[self.ic_results['目标变量'] == target]
+
+            for factor in factors:
+                factor_data = target_data[target_data['因子'] == factor]
+                plt.plot(factor_data['日期'], factor_data['IC值'], label=factor, alpha=0.7)
+
+            plt.axhline(y=0, color='r', linestyle='--', alpha=0.3)
+            plt.title(f'{target}的IC值时间序列')
+            plt.ylabel('IC值')
+            plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
+
+        plt.tight_layout()
+        ic_plot_path = os.path.join(self.output_dir, 'ic_time_series.png')
+        plt.savefig(ic_plot_path, dpi=300, bbox_inches='tight')
+        plt.close()
+        # IC均值条形图
+        plt.figure(figsize=(15, 8))
+        sns.barplot(x='因子', y='IC均值', hue='目标变量', data=self.icir_results)
+        plt.axhline(y=0, color='r', linestyle='--', alpha=0.3)
+        plt.title('各因子IC均值对比')
+        plt.xticks(rotation=45, ha='right')
+        plt.tight_layout()
+        ic_mean_path = os.path.join(self.output_dir, 'ic_mean_comparison.png')
+        plt.savefig(ic_mean_path, dpi=300)
+        plt.close()
+
+        print(f"可视化结果已保存至 {self.output_dir} 目录")
+        return True
+
+    def save_results(self):
+        if self.ic_results is None or self.icir_results is None:
+            print("请先计算IC和ICIR值")
+            return False
+
+        print("保存分析结果...")
+        ic_path = os.path.join(self.output_dir, 'ic_results.csv')
+        self.ic_results.to_csv(ic_path, index=False)
+        icir_path = os.path.join(self.output_dir, 'icir_results.csv')
+        self.icir_results.to_csv(icir_path, index=False)
+        data_path = os.path.join(self.output_dir, 'processed_data.csv')
+        self.data.to_csv(data_path, index=False)
+        print(f"分析结果已保存至 {self.output_dir} 目录")
+        return True
+
+    # 完整的
+    def run(self):
+        print("=" * 50)
+        print(f"开始REITS因子IC与ICIR分析 - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print("=" * 50)
+        success = (self.load_data() and
+                   self.preprocess_data() and
+                   self.create_factors() and
+                   self.calculate_ic_weekly() and
+                   self.calculate_icir() and
+                   self.analyze_factor_performance() and
+                   self.plot_ic_results() and
+                   self.save_results())
+        print("\n" + "=" * 50)
+        if success:
+            print(f"分析完成 - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+            print(f"所有结果已保存至 {self.output_dir} 目录")
+        else:
+            print(f"分析过程中出现错误 - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print("=" * 50)
+
+        return success
