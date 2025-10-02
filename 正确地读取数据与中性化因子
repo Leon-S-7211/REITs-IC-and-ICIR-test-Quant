@@ -1,0 +1,290 @@
+import pandas as pd
+import numpy as np
+import datetime
+import matplotlib.pyplot as plt
+import seaborn as sns
+from matplotlib.font_manager import FontProperties
+import os
+import matplotlib.font_manager as fm
+
+def get_available_chinese_font():
+    font_paths = fm.findSystemFonts()
+    font_names = []
+    for path in font_paths:
+        try:
+            font_prop = fm.FontProperties(fname=path)
+            font_name = font_prop.get_name()
+            font_names.append(font_name)
+        except:
+            continue
+    chinese_fonts = [
+        "SimHei", "WenQuanYi Micro Hei", "Heiti TC",
+        "Microsoft YaHei", "Arial Unicode MS", "SimSun"
+    ]
+
+    for font in chinese_fonts:
+        if font in font_names:
+            return font
+    return None
+def set_chinese_font():
+    """设置中文字体，使用FontProperties确保生效"""
+    available_font = get_available_chinese_font()
+    if available_font:
+        plt.rcParams["font.family"] = [available_font]
+        plt.rcParams['axes.unicode_minus'] = False
+        font_prop = FontProperties(family=available_font)
+        print(f"中文字体设置成功，使用字体: {available_font}")
+        return font_prop
+    else:
+        print("警告：未找到可用中文字体，可能导致中文显示异常")
+        font_prop = FontProperties()
+        plt.rcParams["font.family"] = ["DejaVu Sans", "Arial", "sans-serif"]
+        plt.rcParams['axes.unicode_minus'] = False
+        return font_prop
+
+def load_and_merge_data(reits_info_path, market_cap_path):
+    print(f"正在读取数据文件...")
+    print(f"REITs基本资料路径: {reits_info_path}")
+    print(f"流通市值数据路径: {market_cap_path}")
+    try:
+        df_reits = pd.read_excel(reits_info_path)
+        df_market = pd.read_excel(market_cap_path)
+        print(f"REITs基本资料数据形状: {df_reits.shape}")
+        print(f"流通市值数据形状: {df_market.shape}")
+        if '基金代码' not in df_reits.columns or '资产类型' not in df_reits.columns:
+            raise ValueError("REITs基本资料表必须包含'基金代码'和'资产类型'列")
+        if '基金代码' not in df_market.columns:
+            raise ValueError("流通市值表必须包含'基金代码'列")
+        merged_df = pd.merge(df_market, df_reits, on='基金代码', how='inner')
+        print(f"合并后数据形状: {merged_df.shape}")
+        return merged_df
+    except FileNotFoundError as e:
+        print(f"错误：文件未找到 - {e}")
+        raise
+    except Exception as e:
+        print(f"数据加载错误: {e}")
+        raise
+
+
+def extract_date_columns(merged_df):
+    date_columns = []
+    for col in merged_df.columns:
+        if isinstance(col, datetime.datetime):
+            date_columns.append(col)
+
+    if not date_columns:
+        for col in merged_df.columns:
+            if isinstance(col, str) and ('-' in col or '/' in col):
+                try:
+                    pd.to_datetime(col)
+                    date_columns.append(col)
+                except:
+                    continue
+    if not date_columns:
+        raise ValueError("未找到日期列，请检查数据格式")
+    print(f"提取到 {len(date_columns)} 个日期列")
+    print(f"日期范围: {date_columns[0]} 到 {date_columns[-1]}")
+    return date_columns
+
+def calculate_returns(merged_df, date_columns):
+    start_date = date_columns[0]
+    end_date = date_columns[-1]
+    print(f"计算收益率: {start_date.strftime('%Y-%m-%d')} 到 {end_date.strftime('%Y-%m-%d')}")
+    merged_df['起始市值'] = merged_df[start_date]
+    merged_df['结束市值'] = merged_df[end_date]
+    merged_df['收益率'] = (merged_df['结束市值'] - merged_df['起始市值']) / merged_df['起始市值'] * 100
+    print(f"收益率统计:")
+    print(merged_df['收益率'].describe())
+    return merged_df, start_date, end_date
+
+def industry_neutralization(merged_df):
+    print("\n进行行业中性化处理...")
+    industry_returns = merged_df.groupby('资产类型')['收益率'].agg(['mean', 'std', 'count']).reset_index()
+    industry_returns.columns = ['资产类型', '行业平均收益率', '行业收益率标准差', '基金数量']
+    industry_returns = industry_returns.sort_values('行业平均收益率', ascending=False)
+    industry_returns = industry_returns.dropna(subset=['行业平均收益率'])
+    print(f"行业收益率统计:")
+    print(industry_returns)
+    merged_df = pd.merge(merged_df, industry_returns[['资产类型', '行业平均收益率']], on='资产类型', how='left')
+    merged_df['中性化收益率'] = merged_df['收益率'] - merged_df['行业平均收益率']
+    print(f"\n中性化收益率统计:")
+    print(merged_df['中性化收益率'].describe())
+    return merged_df, industry_returns
+
+
+def create_visualizations(merged_df, industry_returns, start_date, end_date, date_columns, font_prop):
+    print("\n创建可视化图表...")
+    output_dir = '中性化分析图表'
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+
+    # 1. 各行业平均收益率对比图
+    plt.figure(figsize=(12, 6))
+    bars = plt.bar(industry_returns['资产类型'], industry_returns['行业平均收益率'],
+                   color=sns.color_palette("viridis", len(industry_returns)))
+    plt.title('各行业平均收益率对比', fontproperties=font_prop, fontsize=14)
+    plt.xlabel('资产类型', fontproperties=font_prop, fontsize=12)
+    plt.ylabel('平均收益率 (%)', fontproperties=font_prop, fontsize=12)
+    plt.xticks(rotation=45, ha='right', fontproperties=font_prop)
+    plt.grid(axis='y', linestyle='--', alpha=0.7)
+    for bar in bars:
+        height = bar.get_height()
+        plt.text(bar.get_x() + bar.get_width() / 2., height + 5,
+                 f'{height:.1f}%', ha='center', va='bottom', fontsize=10, fontproperties=font_prop)
+
+    plt.tight_layout()
+    plt.savefig(f'{output_dir}/行业平均收益率对比.png', dpi=300)
+    print(f"已保存: {output_dir}/行业平均收益率对比.png")
+
+    # 2. 中性化前后收益率分布对比
+    plt.figure(figsize=(12, 6))
+    sns.histplot(merged_df['收益率'], kde=True, label='原始收益率', alpha=0.5, bins=20)
+    sns.histplot(merged_df['中性化收益率'], kde=True, label='中性化收益率', alpha=0.5, bins=20)
+    plt.axvline(x=0, color='red', linestyle='--', alpha=0.7)
+    plt.title('中性化效果：原始收益率 vs 中性化收益率', fontproperties=font_prop, fontsize=14)
+    plt.xlabel('收益率 (%)', fontproperties=font_prop, fontsize=12)
+    plt.ylabel('频数', fontproperties=font_prop, fontsize=12)
+    plt.legend(prop=font_prop)
+    plt.grid(axis='y', linestyle='--', alpha=0.7)
+    plt.tight_layout()
+    plt.savefig(f'{output_dir}/收益率分布对比.png', dpi=300)
+    print(f"已保存: {output_dir}/收益率分布对比.png")
+
+    # 3. 各行业中性化收益率分布
+    plt.figure(figsize=(14, 8))
+    sns.boxplot(x='资产类型', y='中性化收益率', data=merged_df, palette="Set2")
+    plt.title('各行业中性化收益率分布', fontproperties=font_prop, fontsize=14)
+    plt.xlabel('资产类型', fontproperties=font_prop, fontsize=12)
+    plt.ylabel('中性化收益率 (%)', fontproperties=font_prop, fontsize=12)
+    plt.xticks(rotation=45, ha='right', fontproperties=font_prop)
+    plt.grid(axis='y', linestyle='--', alpha=0.7)
+    plt.tight_layout()
+    plt.savefig(f'{output_dir}/行业中性化收益率分布.png', dpi=300)
+    print(f"已保存: {output_dir}/行业中性化收益率分布.png")
+
+    # 4. 市值与收益率的散点图对比
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 8))
+
+    # 原始收益率散点图
+    scatter1 = sns.scatterplot(x='起始市值', y='收益率', hue='资产类型',
+                               s=100, alpha=0.7, ax=ax1, data=merged_df, palette="Set1")
+    ax1.set_title('市值 vs 原始收益率', fontproperties=font_prop, fontsize=14)
+    ax1.set_xlabel('起始市值 (元)', fontproperties=font_prop, fontsize=12)
+    ax1.set_ylabel('收益率 (%)', fontproperties=font_prop, fontsize=12)
+    ax1.grid(True, linestyle='--', alpha=0.7)
+    ax1.legend(title='资产类型', bbox_to_anchor=(1.05, 1), loc='upper left', prop=font_prop)
+
+    # 中性化收益率散点图
+    scatter2 = sns.scatterplot(x='起始市值', y='中性化收益率', hue='资产类型',
+                               s=100, alpha=0.7, ax=ax2, data=merged_df, palette="Set1")
+    ax2.set_title('市值 vs 中性化收益率', fontproperties=font_prop, fontsize=14)
+    ax2.set_xlabel('起始市值 (元)', fontproperties=font_prop, fontsize=12)
+    ax2.set_ylabel('中性化收益率 (%)', fontproperties=font_prop, fontsize=12)
+    ax2.grid(True, linestyle='--', alpha=0.7)
+    ax2.legend(title='资产类型', bbox_to_anchor=(1.05, 1), loc='upper left', prop=font_prop)
+
+    plt.tight_layout()
+    plt.savefig(f'{output_dir}/市值与收益率散点图对比.png', dpi=300)
+    print(f"已保存: {output_dir}/市值与收益率散点图对比.png")
+
+    # 5. 行业中性化效果对比图
+    plt.figure(figsize=(14, 8))
+    industry_pivot = merged_df.pivot_table(index='资产类型',
+                                           values=['收益率', '中性化收益率'],
+                                           aggfunc=['mean', 'std'])
+
+    x = np.arange(len(industry_pivot))
+    width = 0.35
+
+    plt.bar(x - width / 2, industry_pivot[('mean', '收益率')], width, label='原始平均收益率', color='#4CAF50')
+    plt.bar(x + width / 2, industry_pivot[('mean', '中性化收益率')], width, label='中性化平均收益率', color='#2196F3')
+
+    plt.xlabel('资产类型', fontproperties=font_prop, fontsize=12)
+    plt.ylabel('收益率 (%)', fontproperties=font_prop, fontsize=12)
+    plt.title('行业中性化效果对比', fontproperties=font_prop, fontsize=14)
+    plt.xticks(x, industry_pivot.index, rotation=45, ha='right', fontproperties=font_prop)
+    plt.legend(prop=font_prop)
+    plt.grid(axis='y', linestyle='--', alpha=0.7)
+    plt.tight_layout()
+    plt.savefig(f'{output_dir}/行业中性化效果对比.png', dpi=300)
+    print(f"已保存: {output_dir}/行业中性化效果对比.png")
+
+    # 6. 新增：各行业市值随时间变化趋势图
+    plt.figure(figsize=(16, 10))
+    # 提取日期列并转换为datetime
+    date_cols_dt = pd.to_datetime(date_columns)
+    # 按行业计算每个日期的平均市值
+    industry_time_series = merged_df.groupby('资产类型')[date_columns].mean()
+
+    for industry in industry_time_series.index:
+        plt.plot(date_cols_dt, industry_time_series.loc[industry],
+                 marker='o', markersize=4, label=industry, linewidth=2)
+
+    plt.title('各行业平均市值随时间变化趋势', fontproperties=font_prop, fontsize=14)
+    plt.xlabel('日期', fontproperties=font_prop, fontsize=12)
+    plt.ylabel('平均市值 (元)', fontproperties=font_prop, fontsize=12)
+    plt.xticks(rotation=45, ha='right', fontproperties=font_prop)
+    plt.legend(prop=font_prop, bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.grid(True, linestyle='--', alpha=0.7)
+    plt.tight_layout()
+    plt.savefig(f'{output_dir}/行业市值时间趋势.png', dpi=300)
+    print(f"已保存: {output_dir}/行业市值时间趋势.png")
+
+    # 7. 新增：中性化收益率TOP10和BOTTOM10基金
+    top10 = merged_df.nlargest(10, '中性化收益率')
+    bottom10 = merged_df.nsmallest(10, '中性化收益率')
+    combined = pd.concat([top10, bottom10])
+
+    plt.figure(figsize=(14, 8))
+    colors = ['green' if val > 0 else 'red' for val in combined['中性化收益率']]
+    bars = plt.bar(combined['基金代码'].astype(str), combined['中性化收益率'], color=colors)
+
+    plt.axhline(y=0, color='black', linestyle='-', alpha=0.3)
+    plt.title('中性化收益率最高和最低的10只基金', fontproperties=font_prop, fontsize=14)
+    plt.xlabel('基金代码', fontproperties=font_prop, fontsize=12)
+    plt.ylabel('中性化收益率 (%)', fontproperties=font_prop, fontsize=12)
+    plt.xticks(rotation=90, fontproperties=font_prop)
+    plt.grid(axis='y', linestyle='--', alpha=0.7)
+    plt.tight_layout()
+    plt.savefig(f'{output_dir}/中性化收益率TOP_BOTTOM10.png', dpi=300)
+    print(f"已保存: {output_dir}/中性化收益率TOP_BOTTOM10.png")
+
+
+def save_results(merged_df, industry_returns):
+    print("\n保存处理结果...")
+    result_cols = ['基金代码', '资产类型', '起始市值', '结束市值', '收益率', '行业平均收益率', '中性化收益率']
+    output_df = merged_df[result_cols].copy()
+    output_df.to_excel('行业中性化处理结果.xlsx', index=False)
+    print("已保存: 行业中性化处理结果.xlsx")
+    industry_returns.to_excel('行业收益率统计.xlsx', index=False)
+    print("已保存: 行业收益率统计.xlsx")
+
+
+def main():
+    print("=" * 60)
+    print("REITs基金行业中性化分析")
+    print("=" * 60)
+    font_prop = set_chinese_font()
+    reits_info_path = r"C:\Users\wuyan\Desktop\REITs基本资料.xlsx"
+    market_cap_path = r"C:\Users\wuyan\Desktop\流通市值.xlsx"
+
+    try:
+        merged_df = load_and_merge_data(reits_info_path, market_cap_path)
+        date_columns = extract_date_columns(merged_df)
+        merged_df, start_date, end_date = calculate_returns(merged_df, date_columns)
+        merged_df, industry_returns = industry_neutralization(merged_df)
+        create_visualizations(merged_df, industry_returns, start_date, end_date, date_columns, font_prop)
+        save_results(merged_df, industry_returns)
+
+        print("\n" + "=" * 60)
+        print("行业中性化分析完成！")
+        print(f"处理基金数量: {len(merged_df)}")
+        print(f"涵盖行业数量: {len(industry_returns)}")
+        print(f"分析期间: {start_date.strftime('%Y-%m-%d')} 到 {end_date.strftime('%Y-%m-%d')}")
+        print("=" * 60)
+    except Exception as e:
+        print(f"\n错误: {e}")
+        print("分析失败，请检查数据和路径是否正确")
+
+if __name__ == "__main__":
+    main()
